@@ -141,9 +141,6 @@ Place your documents in the appropriate directory and run the ingestion script t
 
 Contributions are welcome! Please feel free to submit a Pull Request.
 
-## 📄 License
-
-[Add your license here]
 
 ## 🐛 Troubleshooting
 
