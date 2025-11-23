@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Voice Assistant WebApp</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-gray-100 flex items-center justify-center h-screen">
+    
+    <!-- Main content -->
+    <div class="bg-white p-6 rounded-lg shadow-lg text-center">
+        <h1 class="text-2xl font-bold mb-4">Voice Assistant</h1>
+        <p id="status" class="text-gray-600 mb-4">Click the microphone to start</p>
+        <button id="toggleButton" class="bg-blue-500 text-white px-4 py-2 rounded hover:bg-blue-600 disabled:bg-gray-400">
+            <svg class="w-6 h-6 inline" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z"></path>
+            </svg>
+            Start Speaking
+        </button>
+        <p id="permissionStatus" class="mt-4 text-red-600 hidden"></p>
+    </div>
+
+    <!-- Microphone permission popup -->
+    <div id="micPopup" class="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center hidden">
+        <div class="bg-white p-6 rounded-lg shadow-lg max-w-sm w-full text-center">
+            <h2 class="text-xl font-bold mb-4">Microphone Access Required</h2>
+            <p id="popupMessage" class="text-gray-600 mb-4">Please allow microphone access to use the voice assistant.</p>
+            <button id="allowMicButton" class="bg-blue-500 text-white px-4 py-2 rounded hover:bg-blue-600">Allow Microphone</button>
+            <button id="closePopupButton" class="mt-2 text-gray-600 underline">Close</button>
+        </div>
+    </div>
+
+    <script>
+        let ws = null;
+        let stream = null;
+        let audioContext = null;
+        let sourceNode = null;
+        let processorNode = null;
+        let playbackAudioContext = null;
+        let isRecording = false;
+        let hasMicPermission = false;
+        const status = document.getElementById('status');
+        const toggleButton = document.getElementById('toggleButton');
+        const micPopup = document.getElementById('micPopup');
+        const allowMicButton = document.getElementById('allowMicButton');
+        const closePopupButton = document.getElementById('closePopupButton');
+        const permissionStatus = document.getElementById('permissionStatus');
+        let audioQueue = [];
+        let nextStartTime = 0;
+        let isProcessing = false;
+        let activeSources = [];
+        const BUFFER_THRESHOLD = 1; // Low buffer for faster playback
+        const INITIAL_LATENCY = 0.05; // Low latency for near-instant playback
+        const SAMPLE_RATE = 24000; // Match ElevenLabs output
+
+        // Function to create a WAV header for PCM data
+        function createWavHeader(dataLength, sampleRate = SAMPLE_RATE, channels = 1, bitsPerSample = 16) {
+            const buffer = new ArrayBuffer(44);
+            const view = new DataView(buffer);
+
+            function writeString(view, offset, string) {
+                for (let i = 0; i < string.length; i++) {
+                    view.setUint8(offset + i, string.charCodeAt(i));
+                }
+            }
+
+            // RIFF identifier
+            writeString(view, 0, 'RIFF');
+            // RIFF chunk length
+            view.setUint32(4, 36 + dataLength, true);
+            // RIFF type
+            writeString(view, 8, 'WAVE');
+            // format chunk identifier
+            writeString(view, 12, 'fmt ');
+            // format chunk length
+            view.setUint32(16, 16, true);
+            // sample format (PCM)
+            view.setUint16(20, 1, true);
+            // channel count
+            view.setUint16(22, channels, true);
+            // sample rate
+            view.setUint32(24, sampleRate, true);
+            // byte rate (sampleRate * channels * bitsPerSample/8)
+            view.setUint32(28, sampleRate * channels * bitsPerSample / 8, true);
+            // block align (channels * bitsPerSample/8)
+            view.setUint16(32, channels * bitsPerSample / 8, true);
+            // bits per sample
+            view.setUint16(34, bitsPerSample, true);
+            // data chunk identifier
+            writeString(view, 36, 'data');
+            // data chunk length
+            view.setUint32(40, dataLength, true);
+
+            return buffer;
+        }
+
+        // Function to convert base64 PCM to WAV buffer
+        function base64ToWavBuffer(base64) {
+            const audioBytes = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
+            const header = createWavHeader(audioBytes.length, SAMPLE_RATE);
+            const wavBuffer = new ArrayBuffer(header.byteLength + audioBytes.length);
+            const wavView = new Uint8Array(wavBuffer);
+            wavView.set(new Uint8Array(header), 0);
+            wavView.set(audioBytes, header.byteLength);
+            return wavBuffer;
+        }
+
+        async function setupAudioWorklet() {
+            if (!audioContext || audioContext.state === 'closed') {
+                audioContext = new AudioContext();
+                console.log('Recording AudioContext sample rate:', audioContext.sampleRate);
+
+                await audioContext.audioWorklet.addModule(URL.createObjectURL(new Blob([`
+                    class AudioProcessor extends AudioWorkletProcessor {
+                        constructor() {
+                            super();
+                            this.targetSampleRate = 16000;
+                            this.inputSampleRate = sampleRate;
+                            this.bufferSize = Math.floor(this.inputSampleRate * 0.05);
+                            this.buffer = new Float32Array(this.bufferSize);
+                            this.bufferIndex = 0;
+                            this.ratio = this.inputSampleRate / this.targetSampleRate;
+                            this.lastSample = 0;
+                        }
+
+                        resample(inputData, inputLength) {
+                            const outputLength = Math.floor(inputLength / this.ratio);
+                            const outputData = new Float32Array(outputLength);
+                            let inputIndex = 0;
+                            for (let i = 0; i < outputLength; i++) {
+                                const t = i * this.ratio;
+                                const index = Math.floor(t);
+                                const frac = t - index;
+                                const sample1 = index < inputLength ? inputData[index] : 0;
+                                const sample2 = (index + 1) < inputLength ? inputData[index + 1] : 0;
+                                outputData[i] = sample1 + (sample2 - sample1) * frac;
+                                inputIndex += this.ratio;
+                            }
+                            return outputData;
+                        }
+
+                        process(inputs, outputs, parameters) {
+                            const inputData = inputs[0][0];
+                            if (inputData) {
+                                for (let i = 0; i < inputData.length; i++) {
+                                    this.buffer[this.bufferIndex++] = inputData[i];
+                                    if (this.bufferIndex >= this.bufferSize) {
+                                        const resampledData = this.resample(this.buffer, this.bufferSize);
+                                        const int16Array = new Int16Array(resampledData.length);
+                                        for (let j = 0; j < resampledData.length; j++) {
+                                            int16Array[j] = Math.max(-32768, Math.min(32767, Math.floor(resampledData[j] * 32768)));
+                                        }
+                                        this.port.postMessage(int16Array.buffer);
+                                        console.log('Sent audio data to backend:', int16Array.length, 'samples');
+                                        this.bufferIndex = 0;
+                                    }
+                                }
+                            }
+                            return true;
+                        }
+                    }
+                    registerProcessor('audio-processor', AudioProcessor);
+                `], { type: 'application/javascript' })));
+            }
+            return audioContext;
+        }
+
+        async function connectWebSocket() {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                console.log('WebSocket already open, closing existing connection');
+                ws.close();
+            }
+            ws = new WebSocket('ws://localhost:8000/ws/audio');
+            console.log('WebSocket connecting...');
+            ws.onopen = () => {
+                console.log('WebSocket opened');
+                status.textContent = 'Connected to server';
+            };
+            ws.onmessage = async (event) => {
+                const data = JSON.parse(event.data);
+                if (data.type === 'audio') {
+                    console.log('Received audio chunk from backend:', data.audio.substring(0, 50) + '...');
+                    try {
+                        if (isRecording) {
+                            stopRecording();
+                        }
+
+                        if (!playbackAudioContext || playbackAudioContext.state === 'closed') {
+                            playbackAudioContext = new AudioContext({ sampleRate: SAMPLE_RATE });
+                            console.log('Playback AudioContext sample rate:', playbackAudioContext.sampleRate);
+                        }
+
+                        const wavBuffer = base64ToWavBuffer(data.audio);
+                        audioQueue.push(wavBuffer);
+                        if (!isProcessing && audioQueue.length >= BUFFER_THRESHOLD) {
+                            isProcessing = true;
+                            status.textContent = 'Streaming audio response...';
+                            processAudioQueue();
+                        }
+                    } catch (err) {
+                        console.error('Error queuing audio:', err);
+                        status.textContent = 'Error streaming audio';
+                        if (!isRecording) {
+                            startRecording();
+                        }
+                    }
+                }
+            };
+            ws.onclose = () => {
+                console.log('WebSocket closed');
+                status.textContent = 'Something is going wrong ...';
+                setTimeout(connectWebSocket, 5000);
+            };
+            ws.onerror = (error) => {
+                console.error('WebSocket error:', error);
+                status.textContent = 'WebSocket error';
+            };
+        }
+
+        async function processAudioQueue() {
+            while (audioQueue.length > 0) {
+                const audioData = audioQueue.shift();
+                try {
+                    const audioBuffer = await playbackAudioContext.decodeAudioData(audioData);
+                    const source = playbackAudioContext.createBufferSource();
+                    source.buffer = audioBuffer;
+                    source.connect(playbackAudioContext.destination);
+                    const now = playbackAudioContext.currentTime;
+                    if (nextStartTime < now + INITIAL_LATENCY) {
+                        nextStartTime = now + INITIAL_LATENCY;
+                    }
+                    source.start(nextStartTime);
+                    activeSources.push(source);
+                    nextStartTime += audioBuffer.duration;
+                    source.onended = () => {
+                        activeSources = activeSources.filter(s => s !== source);
+                        if (audioQueue.length === 0 && activeSources.length === 0) {
+                            console.log('Audio playback finished');
+                            status.textContent = 'Listening again...';
+                            if (!isRecording) {
+                                startRecording();
+                            }
+                        }
+                    };
+                } catch (err) {
+                    console.error('Audio decode/play error:', err);
+                }
+            }
+            isProcessing = false;
+            if (audioQueue.length > 0) {
+                processAudioQueue();
+            } else {
+                status.textContent = 'Playback complete';
+            }
+        }
+
+        async function startRecording() {
+            if (isRecording) return;
+            try {
+                if (!stream || !hasMicPermission) {
+                    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    hasMicPermission = true;
+                }
+                audioContext = await setupAudioWorklet();
+                sourceNode = audioContext.createMediaStreamSource(stream);
+                processorNode = new AudioWorkletNode(audioContext, 'audio-processor');
+                processorNode.port.onmessage = (event) => {
+                    if (ws && ws.readyState === WebSocket.OPEN) {
+                        ws.send(event.data);
+                    }
+                };
+                sourceNode.connect(processorNode);
+                processorNode.connect(audioContext.destination);
+                isRecording = true;
+                toggleButton.textContent = 'Stop Speaking';
+                status.textContent = 'Listening...';
+                micPopup.classList.add('hidden');
+            } catch (err) {
+                console.error('Error starting recording:', err);
+                permissionStatus.classList.remove('hidden');
+                permissionStatus.textContent = 'Microphone access denied. Please allow access to continue.';
+                micPopup.classList.remove('hidden');
+                status.textContent = 'Error accessing microphone';
+            }
+        }
+
+        function stopRecording() {
+            if (!isRecording) return;
+            if (sourceNode) {
+                sourceNode.disconnect();
+            }
+            if (processorNode) {
+                processorNode.disconnect();
+            }
+            if (audioContext) {
+                audioContext.close();
+            }
+            isRecording = false;
+            toggleButton.textContent = 'Start Speaking';
+            status.textContent = 'Stopped recording';
+        }
+
+        toggleButton.addEventListener('click', () => {
+            if (isRecording) {
+                stopRecording();
+            } else {
+                micPopup.classList.remove('hidden');
+            }
+        });
+
+        allowMicButton.addEventListener('click', async () => {
+            try {
+                await startRecording();
+            } catch (err) {
+                console.error('Error after allowing microphone:', err);
+            }
+        });
+
+        closePopupButton.addEventListener('click', () => {
+            micPopup.classList.add('hidden');
+            status.textContent = 'Microphone access cancelled';
+        });
+
+        window.onload = () => {
+            connectWebSocket();
+        };
+
+        window.onbeforeunload = () => {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.close();
+            }
+            stopRecording();
+            if (stream) {
+                stream.getTracks().forEach(track => track.stop());
+            }
+        };
+    </script>
+</body>
+</html>
